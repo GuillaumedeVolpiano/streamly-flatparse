@@ -43,6 +43,15 @@
 -- A flatparse parser cannot be turned into a Streamly @Parser@, to be put
 -- together with others: the results here come with the rest of the
 -- stream instead, to go on from.
+--
+-- = Parsers with effects
+--
+-- Each function has a variant for 'ParserIO', ending in @IO@, which works
+-- in any 'MonadIO', and one for 'ParserST', ending in @ST@, which works in
+-- 'ST'. 'parseBreak' and 'parseMany' run the parser again from the start
+-- of its input each time more arrays have come: __its effects are done
+-- again at each attempt__, and those of the attempts that failed are not
+-- undone. 'parseBreakOn' and 'parseArray' run it once.
 module Streamly.External.FlatParse
   ( -- * Errors
     ParseError (..)
@@ -55,12 +64,29 @@ module Streamly.External.FlatParse
   , parse
   , parseBreakOn
   , parseMany
+
+    -- * Parsers in IO
+  , parseArrayIO
+  , parseBreakIO
+  , parseIO
+  , parseBreakOnIO
+  , parseManyIO
+
+    -- * Parsers in ST
+  , parseArrayST
+  , parseBreakST
+  , parseST
+  , parseBreakOnST
+  , parseManyST
   ) where
 
+import Control.Monad.IO.Class (MonadIO, liftIO)
+import Control.Monad.ST (ST)
 import Data.ByteString (ByteString, breakSubstring, empty)
 import Data.ByteString qualified as BS (drop, length, null, splitAt, take)
 import Data.Word (Word8)
-import FlatParse.Basic (Parser, Result (Err, Fail, OK), runParser)
+import FlatParse.Basic (Parser, ParserIO, ParserST, Result (Err, Fail, OK),
+                        runParser, runParserIO, runParserST)
 import Streamly.Data.Array (Array)
 import Streamly.Data.Stream (Stream, unfoldrM)
 import Streamly.Data.StreamK (StreamK, cons, fromStream, nil, uncons)
@@ -80,10 +106,15 @@ data ParseError e
 -- | Run a parser on one array, which holds the whole input. What the
 -- parser did not read is left out.
 parseArray :: Parser e a -> Array Word8 -> Either (ParseError e) a
-parseArray parser array = case runParser parser (fromArray array) of
+parseArray parser array = outcome (runParser parser (fromArray array))
+
+-- | What a parser gave, without the bytes it did not read.
+outcome :: Result e a -> Either (ParseError e) a
+outcome = \case
   OK found _ -> Right found
   Fail -> Left Mismatch
   Err problem -> Left (ParserError problem)
+{-# INLINE outcome #-}
 
 -- | Run a parser on the start of a stream of arrays, and give the stream
 -- that follows what it read. The parser is given at most a number of
@@ -93,25 +124,31 @@ parseArray parser array = case runParser parser (fromArray array) of
 -- After a failure the stream given back is the input from its start,
 -- nothing lost.
 parseBreak :: Monad m => Int -> Parser e a -> StreamK m (Array Word8) -> m (Either (ParseError e) a, StreamK m (Array Word8))
-parseBreak limit parser input = do
-  (outcome, left, rest) <- advance limit parser empty input
-  pure (outcome, prepend left rest)
+parseBreak limit parser = breakWith limit (pure . runParser parser)
 {-# INLINE parseBreak #-}
 
--- | Run a parser on bytes already taken from a stream of arrays, followed
--- by that stream: the result, the bytes taken that the parser did not
--- read, and the stream after them. Nothing is copied unless the parser
--- needs bytes of a further array: those left over are a slice of those
--- given. After a failure the bytes given back are all those taken.
-advance :: Monad m => Int -> Parser e a -> ByteString -> StreamK m (Array Word8) -> m (Either (ParseError e) a, ByteString, StreamK m (Array Word8))
-advance limit parser taken input
+-- | 'parseBreak', with the function that runs the parser.
+breakWith :: Monad m => Int -> (ByteString -> m (Result e a)) -> StreamK m (Array Word8) -> m (Either (ParseError e) a, StreamK m (Array Word8))
+breakWith limit run input = do
+  (found, left, rest) <- advance limit run empty input
+  pure (found, prepend left rest)
+{-# INLINE breakWith #-}
+
+-- | Run a parser, by the function given, on bytes already taken from a
+-- stream of arrays, followed by that stream: the result, the bytes taken
+-- that the parser did not read, and the stream after them. Nothing is
+-- copied unless the parser needs bytes of a further array: those left
+-- over are a slice of those given. After a failure the bytes given back
+-- are all those taken.
+advance :: Monad m => Int -> (ByteString -> m (Result e a)) -> ByteString -> StreamK m (Array Word8) -> m (Either (ParseError e) a, ByteString, StreamK m (Array Word8))
+advance limit run taken input
   | BS.null taken = gather taken input
   | otherwise = attempt False taken input
   where
     -- Try the parser on what has come so far, no further than the limit.
     attempt atEnd gathered rest =
       let allowed = BS.take limit gathered
-       in case runParser parser allowed of
+       in run allowed >>= \case
             OK found leftover -> pure (Right found, BS.drop (BS.length allowed - BS.length leftover) gathered, rest)
             Err problem -> pure (Left (ParserError problem), gathered, rest)
             Fail
@@ -142,28 +179,39 @@ parse limit parser input = fst <$> parseBreak limit parser input
 --
 -- After a failure the stream given back is the input from its start.
 parseBreakOn :: Monad m => ByteString -> Int -> Parser e a -> StreamK m (Array Word8) -> m (Either (ParseError e) a, StreamK m (Array Word8))
-parseBreakOn delimiter limit parser = gather empty
+parseBreakOn delimiter limit parser = breakOnWith delimiter limit (pure . runParser parser)
+{-# INLINE parseBreakOn #-}
+
+-- | 'parseBreakOn', with the function that runs the parser.
+breakOnWith :: Monad m => ByteString -> Int -> (ByteString -> m (Result e a)) -> StreamK m (Array Word8) -> m (Either (ParseError e) a, StreamK m (Array Word8))
+breakOnWith delimiter limit run = gather empty
   where
     gather buffered input = case breakSubstring delimiter (BS.take limit buffered) of
       (before, found)
         | not (BS.null delimiter) && not (BS.null found) ->
             let size = BS.length before + BS.length delimiter
                 (block, after) = BS.splitAt size buffered
-             in pure $ case runParser parser block of
-                  OK value _ -> (Right value, prepend after input)
-                  Fail -> (Left Mismatch, prepend buffered input)
-                  Err problem -> (Left (ParserError problem), prepend buffered input)
+             in run block >>= \case
+                  OK value _ -> pure (Right value, prepend after input)
+                  Fail -> pure (Left Mismatch, prepend buffered input)
+                  Err problem -> pure (Left (ParserError problem), prepend buffered input)
         | BS.length buffered >= limit -> pure (Left (TooLong limit), prepend buffered input)
         | otherwise ->
             uncons input >>= \case
               Nothing -> pure (Left Mismatch, prepend buffered nil)
               Just (array, rest) -> gather (buffered <> fromArray array) rest
+{-# INLINE breakOnWith #-}
 
 -- | Run a parser again and again on a stream of arrays, as 'parseBreak'
 -- does, and give what it finds. The stream ends with the input, or after
 -- the first error, which is its last element.
 parseMany :: Monad m => Int -> Parser e a -> Stream m (Array Word8) -> Stream m (Either (ParseError e) a)
-parseMany limit parser = unfoldrM next . Just . (,) empty . fromStream
+parseMany limit parser = manyWith limit (pure . runParser parser)
+{-# INLINE parseMany #-}
+
+-- | 'parseMany', with the function that runs the parser.
+manyWith :: Monad m => Int -> (ByteString -> m (Result e a)) -> Stream m (Array Word8) -> Stream m (Either (ParseError e) a)
+manyWith limit run = unfoldrM next . Just . (,) empty . fromStream
   where
     -- The bytes taken from the stream and not parsed yet, and the stream
     -- after them: they are kept as they are from one result to the next,
@@ -176,7 +224,7 @@ parseMany limit parser = unfoldrM next . Just . (,) empty . fromStream
             Just (bytes, rest) -> result bytes rest
       | otherwise = result taken input
     result taken input =
-      advance limit parser taken input >>= \case
+      advance limit run taken input >>= \case
         (Right found, left, rest) -> pure (Just (Right found, Just (left, rest)))
         (Left problem, _, _) -> pure (Just (Left problem, Nothing))
     -- The first array of the stream that holds something, if any.
@@ -188,7 +236,57 @@ parseMany limit parser = unfoldrM next . Just . (,) empty . fromStream
           | otherwise -> pure (Just (bytes, rest))
           where
             bytes = fromArray array
-{-# INLINE parseMany #-}
+{-# INLINE manyWith #-}
+
+-- | 'parseArray' for a parser in 'IO'.
+parseArrayIO :: MonadIO m => ParserIO e a -> Array Word8 -> m (Either (ParseError e) a)
+parseArrayIO parser array = liftIO (outcome <$> runParserIO parser (fromArray array))
+
+-- | 'parseBreak' for a parser in 'IO'. The parser is run again at each
+-- attempt, its effects with it.
+parseBreakIO :: MonadIO m => Int -> ParserIO e a -> StreamK m (Array Word8) -> m (Either (ParseError e) a, StreamK m (Array Word8))
+parseBreakIO limit parser = breakWith limit (liftIO . runParserIO parser)
+{-# INLINE parseBreakIO #-}
+
+-- | 'parse' for a parser in 'IO'.
+parseIO :: MonadIO m => Int -> ParserIO e a -> StreamK m (Array Word8) -> m (Either (ParseError e) a)
+parseIO limit parser input = fst <$> parseBreakIO limit parser input
+
+-- | 'parseBreakOn' for a parser in 'IO'. The parser is run once.
+parseBreakOnIO :: MonadIO m => ByteString -> Int -> ParserIO e a -> StreamK m (Array Word8) -> m (Either (ParseError e) a, StreamK m (Array Word8))
+parseBreakOnIO delimiter limit parser = breakOnWith delimiter limit (liftIO . runParserIO parser)
+{-# INLINE parseBreakOnIO #-}
+
+-- | 'parseMany' for a parser in 'IO'. The parser is run again at each
+-- attempt, its effects with it.
+parseManyIO :: MonadIO m => Int -> ParserIO e a -> Stream m (Array Word8) -> Stream m (Either (ParseError e) a)
+parseManyIO limit parser = manyWith limit (liftIO . runParserIO parser)
+{-# INLINE parseManyIO #-}
+
+-- | 'parseArray' for a parser in 'ST'.
+parseArrayST :: ParserST s e a -> Array Word8 -> ST s (Either (ParseError e) a)
+parseArrayST parser array = outcome <$> runParserST parser (fromArray array)
+
+-- | 'parseBreak' for a parser in 'ST'. The parser is run again at each
+-- attempt, its effects with it.
+parseBreakST :: Int -> ParserST s e a -> StreamK (ST s) (Array Word8) -> ST s (Either (ParseError e) a, StreamK (ST s) (Array Word8))
+parseBreakST limit parser = breakWith limit (runParserST parser)
+{-# INLINE parseBreakST #-}
+
+-- | 'parse' for a parser in 'ST'.
+parseST :: Int -> ParserST s e a -> StreamK (ST s) (Array Word8) -> ST s (Either (ParseError e) a)
+parseST limit parser input = fst <$> parseBreakST limit parser input
+
+-- | 'parseBreakOn' for a parser in 'ST'. The parser is run once.
+parseBreakOnST :: ByteString -> Int -> ParserST s e a -> StreamK (ST s) (Array Word8) -> ST s (Either (ParseError e) a, StreamK (ST s) (Array Word8))
+parseBreakOnST delimiter limit parser = breakOnWith delimiter limit (runParserST parser)
+{-# INLINE parseBreakOnST #-}
+
+-- | 'parseMany' for a parser in 'ST'. The parser is run again at each
+-- attempt, its effects with it.
+parseManyST :: Int -> ParserST s e a -> Stream (ST s) (Array Word8) -> Stream (ST s) (Either (ParseError e) a)
+parseManyST limit parser = manyWith limit (runParserST parser)
+{-# INLINE parseManyST #-}
 
 -- | A stream with bytes put back before it.
 prepend :: ByteString -> StreamK m (Array Word8) -> StreamK m (Array Word8)

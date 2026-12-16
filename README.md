@@ -39,6 +39,12 @@ numbers = parseMany 100 line
 
 Each takes the largest number of bytes the parser may be given.
 
+Each also has a variant for flatparse's `ParserIO`, ending in `IO`, which
+works in any `MonadIO`, and one for `ParserST`, ending in `ST`. As
+`parseBreak` and `parseMany` try the parser again each time an array
+comes, they do its effects again too, and do not undo those of the
+attempts that failed; `parseBreakOn` and `parseArray` run it once.
+
 ## What the parsers must be like
 
 - For `parseBreak` and `parseMany`, a failure is taken to mean that the
