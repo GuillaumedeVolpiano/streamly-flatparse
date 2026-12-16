@@ -1,6 +1,6 @@
 # Revision history for streamly-flatparse
 
-## 0.1.1.0 -- unreleased
+## 0.1.1.0 -- 2026-12-16
 
 * Variants of each function for flatparse's `ParserIO` (`parseBreakIO`,
   `parseIO`, `parseBreakOnIO`, `parseManyIO`, `parseArrayIO`), in any
